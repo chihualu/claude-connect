@@ -139,6 +139,8 @@ npm test --prefix connector
 
 ## 上游參考
 
+下一版的功能建議、上游實作對照與驗收情境整理在[協作架構評估](docs/architecture-review.md)。
+
 - [Warren](https://github.com/Dymyt-ry/warren) 的 Session 定址、離線收件與送達確認。
 - [claude-chat](https://github.com/vikrantjain/claude-chat) 和 [Anthropic fakechat](https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/fakechat) 的 Claude Code Channels 通訊路徑。
 - [Pixel Agents](https://github.com/pixel-agents-hq/pixel-agents) 和 [Claude Office](https://github.com/paulrobello/claude-office) 的事件驅動工作室。
