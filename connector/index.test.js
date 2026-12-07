@@ -19,6 +19,14 @@ const message = {
   taskId: 'task-id',
   decisionId: 'decision-id',
 };
+const feedback = {
+  ...message,
+  id: 'feedback-id',
+  kind: 'task.changes_requested',
+  attemptId: 'attempt-id',
+  commitSha: 'a'.repeat(40),
+  text: 'Example free-form verification evidence',
+};
 
 async function eventually(condition) {
   const deadline = Date.now() + 8000;
@@ -28,7 +36,7 @@ async function eventually(condition) {
   }
 }
 
-async function fixture(t, { failFirstAck = false } = {}) {
+async function fixture(t, { failFirstAck = false, inboxItem = message } = {}) {
   const requests = [];
   const clients = [];
   let acknowledgments = 0;
@@ -46,10 +54,10 @@ async function fixture(t, { failFirstAck = false } = {}) {
         assert.equal(request.headers.authorization, 'Bearer session-token');
         if (request.url === '/api/rooms') payload = [{ id: 'room-id' }];
         if (request.url === '/api/sessions/heartbeat') payload = { ok: true };
-        if (request.url === '/api/inbox?after=0&limit=20') {
-          payload = { messages: acknowledgments > Number(failFirstAck) ? [] : [message] };
+        if (request.url === '/api/inbox?after=0&limit=20&includeTaskFeedback=true') {
+          payload = { messages: acknowledgments > Number(failFirstAck) ? [] : [inboxItem] };
         }
-        if (request.url === '/api/inbox/message-id/ack') {
+        if (request.url === '/api/inbox/' + inboxItem.id + '/ack') {
           acknowledgments += 1;
           if (acknowledgments === 1 && failFirstAck) {
             response.statusCode = 503;
@@ -62,6 +70,8 @@ async function fixture(t, { failFirstAck = false } = {}) {
           assert(request.headers['idempotency-key']);
           payload = { id: 'reply-id', ...data };
         }
+        if (request.url === '/api/rooms/room-id/decisions') payload = { id: 'decision-id' };
+        if (request.url === '/api/rooms/room-id/tasks') payload = { id: 'task-id' };
         if (request.url === '/api/rooms/room-id/tasks/task-id/claim') {
           response.statusCode = 409;
           payload = { error: 'This room is paused.' };
@@ -158,4 +168,55 @@ test('Channels sends a typed assignment once while retrying the ACK', async t =>
   });
   assert.equal(result.isError, true);
   assert.equal(result.content[0].text, 'This room is paused.');
+});
+
+test('decision and task retries forward the same caller key in the header', async t => {
+  const { start, requests } = await fixture(t);
+  const client = await start({ env: { CLAUDE_CONNECT_TOKEN: 'session-token' } });
+  const cases = [
+    ['propose_decision', 'decisions', { summary: 'Add activity log', criteria: 'Lists room activity' }],
+    ['assign_task', 'tasks', {
+      decisionId: 'decision-id', title: 'Add export', description: 'Export room events',
+      assigneeSessionId: 'session-id', leaderEpoch: 1, dependsOnTaskIds: [],
+    }],
+  ];
+  for (const [name, route, args] of cases) {
+    const idempotencyKey = 'test:' + name;
+    for (let i = 0; i < 2; i++) {
+      await call(client, name, { roomId: 'room-id', ...args, idempotencyKey });
+    }
+    await call(client, name, { roomId: 'room-id', ...args });
+    const posted = requests.filter(request => request.path === '/api/rooms/room-id/' + route);
+    assert.deepEqual(posted.map(request => request.headers['idempotency-key']), [idempotencyKey, idempotencyKey, undefined]);
+    assert.deepEqual(posted.map(request => request.data), [args, args, args]);
+  }
+});
+
+test('manual MCP reads verification feedback without acknowledging or starting repair work', async t => {
+  const { start, requests, ackCount } = await fixture(t, { inboxItem: feedback });
+  const client = await start({ env: { CLAUDE_CONNECT_TOKEN: 'session-token' } });
+  assert.deepEqual((await call(client, 'read_inbox')).messages, [feedback]);
+  assert.equal(ackCount(), 0);
+  assert(!requests.some(request => request.path.endsWith('/claim')));
+});
+
+test('Channels reports failed verification with attempt and commit, even in automatic assignment mode', async t => {
+  const { start, requests, ackCount } = await fixture(t, { inboxItem: feedback });
+  const notifications = [];
+  await start({
+    args: ['--channels', '--work-on-assignment'],
+    env: { CLAUDE_CONNECT_TOKEN: 'session-token' },
+    notifications,
+  });
+  await eventually(() => ackCount() === 1 && notifications.length === 1);
+  const [{ meta, content }] = notifications;
+  assert.deepEqual(meta, {
+    room_id: feedback.roomId, message_id: feedback.id, kind: feedback.kind,
+    task_id: feedback.taskId, decision_id: feedback.decisionId,
+    attempt_id: feedback.attemptId, commit_sha: feedback.commitSha,
+  });
+  assert.match(content, /task_status/);
+  assert.match(content, /claim_task before starting a new attempt/);
+  assert(!content.includes(feedback.text));
+  assert(!requests.some(request => request.path.endsWith('/claim')));
 });

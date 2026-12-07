@@ -119,23 +119,37 @@ export function roomPath(roomId: string, suffix = '') {
   return '/rooms/' + encodeURIComponent(roomId) + suffix
 }
 
-export async function request<T>(token: string, path: string, body?: object, signal?: AbortSignal): Promise<T> {
-  const headers = new Headers()
+async function fetchApi(token: string, path: string, body?: object, init: RequestInit = {}) {
+  const headers = new Headers(init.headers)
   if (token) headers.set('Authorization', 'Bearer ' + token)
   if (body) headers.set('Content-Type', 'application/json')
 
   const response = await fetch('/api' + path, {
+    ...init,
     method: body ? 'POST' : 'GET',
     body: body ? JSON.stringify(body) : undefined,
     headers,
-    signal,
   })
 
-  const data = await response.json().catch(() => null)
   if (!response.ok) {
+    const data = await response.json().catch(() => null)
     throw new Error(typeof data?.error === 'string' ? data.error : 'Request failed (' + response.status + ')')
   }
-  return data as T
+  return response
+}
+
+export async function request<T>(token: string, path: string, body?: object, signal?: AbortSignal, idempotencyKey?: string): Promise<T> {
+  const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined
+  const response = await fetchApi(token, path, body, { signal, headers })
+  return response.json().catch(() => null) as Promise<T>
+}
+
+export async function fetchRoomHistory(token: string, roomId: string, signal: AbortSignal) {
+  const response = await fetchApi(token, roomPath(roomId, '/export'), undefined, { signal, cache: 'no-store' })
+  if (!response.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) {
+    throw new Error('The server did not return a JSON export.')
+  }
+  return response.blob()
 }
 
 export function timeLabel(iso: string) {

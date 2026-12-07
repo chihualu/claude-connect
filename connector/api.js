@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+export const inboxPath = limit => '/api/inbox?after=0&limit=' + limit + '&includeTaskFeedback=true';
+
 function apiUrl(raw) {
   const url = new URL(raw ?? 'http://127.0.0.1:3000');
   if (url.protocol !== 'https:' &&

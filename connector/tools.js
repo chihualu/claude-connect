@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { inboxPath } from './api.js';
 
 const id = z.string().min(1).max(36).regex(/^[A-Za-z0-9_-]+$/);
 const roomId = id.describe('The room ID from list_rooms or join_room.');
-const taskId = id.describe('The task ID from room_status or a task.assigned Channel event.');
+const taskId = id.describe('The task ID from room_status or a task notification.');
 const attemptId = id.describe('The current claimed attempt ID.');
 const messageId = id.describe('The message ID from read_inbox or Channel metadata.');
 const commitSha = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i)
@@ -12,6 +13,8 @@ const evidence = z.string().trim().min(1).max(12_000)
   .describe('Commands and observed outcomes that support this submission or review.');
 const leaderEpoch = z.number().int().nonnegative()
   .describe('The current room leader epoch from room_status.');
+const idempotencyKey = z.string().min(1).max(100).regex(/^[A-Za-z0-9_:-]+$/).optional()
+  .describe('Choose a unique key before the first call. Reuse it with the same arguments if the outcome is unknown.');
 
 const roomPath = id => '/api/rooms/' + id;
 const taskPath = (room, task) => roomPath(room) + '/tasks/' + task;
@@ -52,15 +55,15 @@ export function registerTools(server, api) {
       roomId,
       text: z.string().trim().min(1).max(20_000),
       targetSessionId: id.optional(),
-      idempotencyKey: z.string().min(1).max(100).regex(/^[A-Za-z0-9_:-]+$/).optional(),
+      idempotencyKey,
     },
     ({ roomId, idempotencyKey, ...message }) => post(
       roomPath(roomId) + '/messages', message, idempotencyKey || randomUUID(),
     ));
 
-  tool('read_inbox', 'Read targeted messages and assignments without acknowledging them. Works when the client does not support automatic Channel delivery.',
+  tool('read_inbox', 'Read targeted messages, assignments, and requests for changes without acknowledging them. For verification feedback, use task_status to check the attempt, commit, and evidence before any action.',
     { limit: z.number().int().min(1).max(250).optional() },
-    ({ limit = 20 }) => request('/api/inbox?after=0&limit=' + limit));
+    ({ limit = 20 }) => request(inboxPath(limit)));
 
   tool('ack_inbox', 'Acknowledge an item after reading it. Acknowledgment records receipt and does not claim or complete a task.',
     { messageId },
@@ -71,8 +74,9 @@ export function registerTools(server, api) {
       roomId,
       summary: z.string().trim().min(1).max(4000),
       criteria: z.string().trim().min(1).max(8000),
+      idempotencyKey,
     },
-    ({ roomId, ...decision }) => post(roomPath(roomId) + '/decisions', decision));
+    ({ roomId, idempotencyKey, ...decision }) => post(roomPath(roomId) + '/decisions', decision, idempotencyKey));
 
   tool('assign_task', 'As the current Leader, assign scoped work under a human-approved decision. The server validates the approval and leader epoch.',
     {
@@ -82,10 +86,11 @@ export function registerTools(server, api) {
       description: z.string().trim().min(1).max(8000),
       assigneeSessionId: id,
       leaderEpoch,
+      idempotencyKey,
       dependsOnTaskIds: z.array(id).max(50).optional()
         .describe('Earlier tasks in this room that must finish before this task can start.'),
     },
-    ({ roomId, ...task }) => post(roomPath(roomId) + '/tasks', task));
+    ({ roomId, idempotencyKey, ...task }) => post(roomPath(roomId) + '/tasks', task, idempotencyKey));
 
   tool('task_status', 'Read the current assignment and attempt before doing any work.',
     { roomId, taskId },

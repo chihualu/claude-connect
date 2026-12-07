@@ -11,10 +11,13 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
@@ -43,6 +46,8 @@ class StudioStore {
         LEFT JOIN studio_reviews rv ON rv.attempt_id = a.id
         LEFT JOIN studio_ci_checks ci ON ci.attempt_id = a.id
         """;
+    private static final String ATTEMPT_HISTORY_SELECT = "SELECT a.task_id, " + ATTEMPT_FIELDS
+        + " FROM studio_attempts a " + ATTEMPT_JOINS;
     private static final String TASK_SELECT = "SELECT t.*, " + ATTEMPT_FIELDS + ", " + """
                (SELECT ARRAY_AGG(d.dependency_task_id ORDER BY d.dependency_task_id)
                 FROM studio_task_dependencies d WHERE d.task_id = t.id) AS depends_on_task_ids
@@ -138,19 +143,54 @@ class StudioStore {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public RoomSnapshot snapshot(Actor actor, String roomId) {
         Room room = room(actor, roomId);
-        List<Session> sessions = db.query("""
-            SELECT s.* FROM studio_sessions s JOIN studio_room_members m ON s.id = m.session_id
-            WHERE m.room_id = ? ORDER BY s.created_at, s.id
-            """, StudioStore::sessionRow, roomId);
         List<Message> messages = db.query("""
             SELECT * FROM (SELECT * FROM studio_messages WHERE room_id = ? AND kind = 'chat.message'
             ORDER BY sequence DESC LIMIT 300) recent ORDER BY sequence
             """, StudioStore::messageRow, roomId);
-        List<Decision> decisions = db.query("SELECT * FROM studio_decisions WHERE room_id = ? ORDER BY created_at, id",
+        return new RoomSnapshot(room, roomSessions(roomId), messages, roomDecisions(roomId), roomTasks(roomId));
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public RoomExport exportRoom(Actor actor, String roomId) {
+        Room room = room(actor, roomId);
+        String exportedAt = now();
+        List<Message> messages = db.query("""
+            SELECT * FROM studio_messages WHERE room_id = ? AND kind = 'chat.message' ORDER BY sequence
+            """, StudioStore::messageRow, roomId);
+        Map<String, List<AttemptHistory>> histories = db.query(ATTEMPT_HISTORY_SELECT + """
+            JOIN studio_tasks t ON t.id = a.task_id
+            WHERE t.room_id = ? ORDER BY a.claimed_at DESC, a.id
+            """, rows -> {
+                Map<String, List<AttemptHistory>> result = new HashMap<>();
+                while (rows.next()) {
+                    result.computeIfAbsent(rows.getString("task_id"), id -> new ArrayList<>())
+                        .add(attemptHistoryRow(rows));
+                }
+                return result;
+            }, roomId);
+        List<ExportTask> tasks = roomTasks(roomId).stream()
+            .map(task -> new ExportTask(task, histories.getOrDefault(task.id(), List.of())))
+            .toList();
+        List<Event> history = db.query("SELECT * FROM studio_events WHERE room_id = ? ORDER BY sequence",
+            StudioStore::eventRow, roomId);
+        return new RoomExport(1, exportedAt, room, roomSessions(roomId), messages, roomDecisions(roomId), tasks, history);
+    }
+
+    private List<Session> roomSessions(String roomId) {
+        return db.query("""
+            SELECT s.* FROM studio_sessions s JOIN studio_room_members m ON s.id = m.session_id
+            WHERE m.room_id = ? ORDER BY s.created_at, s.id
+            """, StudioStore::sessionRow, roomId);
+    }
+
+    private List<Decision> roomDecisions(String roomId) {
+        return db.query("SELECT * FROM studio_decisions WHERE room_id = ? ORDER BY created_at, id",
             StudioStore::decisionRow, roomId);
-        List<Task> tasks = db.query(TASK_SELECT + "WHERE t.room_id = ? ORDER BY t.created_at, t.id",
+    }
+
+    private List<Task> roomTasks(String roomId) {
+        return db.query(TASK_SELECT + "WHERE t.room_id = ? ORDER BY t.created_at, t.id",
             StudioStore::taskRow, roomId);
-        return new RoomSnapshot(room, sessions, messages, decisions, tasks);
     }
 
     @Transactional
@@ -232,7 +272,7 @@ class StudioStore {
                 return earlier;
             }
         }
-        String messageId = insertMessage(actor, roomId, targetSessionId, "chat.message", text, null, null);
+        String messageId = insertMessage(actor, roomId, targetSessionId, "chat.message", text, null, null, null);
         if (requestKey != null) {
             db.update("""
                 INSERT INTO studio_message_requests(room_id, actor_id, request_key, message_id) VALUES (?, ?, ?, ?)
@@ -241,13 +281,14 @@ class StudioStore {
         return first("SELECT * FROM studio_messages WHERE id = ?", StudioStore::messageRow, messageId);
     }
 
-    Inbox inbox(Actor actor, long after, int limit) {
+    Inbox inbox(Actor actor, long after, int limit, boolean includeTaskFeedback) {
         requireSession(actor);
         heartbeat(actor);
         List<Message> messages = db.query("""
             SELECT m.* FROM studio_messages m JOIN studio_rooms r ON m.room_id = r.id
-            WHERE m.sequence > ? AND
-            """ + INBOX_ACCESS + "ORDER BY sequence LIMIT ?", StudioStore::messageRow, after, actor.sessionId(), limit);
+            WHERE m.sequence > ? AND (m.kind <> 'task.changes_requested' OR ?) AND
+            """ + INBOX_ACCESS + "ORDER BY sequence LIMIT ?", StudioStore::messageRow,
+            after, includeTaskFeedback, actor.sessionId(), limit);
         return new Inbox(messages, messages.isEmpty() ? after : messages.getLast().sequence());
     }
 
@@ -271,9 +312,7 @@ class StudioStore {
         room(actor, roomId);
         List<Event> events = db.query("""
             SELECT * FROM studio_events WHERE room_id = ? AND sequence > ? ORDER BY sequence LIMIT ?
-            """, (r, i) -> new Event(r.getLong("sequence"), r.getString("room_id"), r.getString("type"),
-                r.getString("entity_id"), r.getString("actor_session_id"), r.getString("actor_kind"),
-                r.getString("created_at")), roomId, after, limit);
+            """, StudioStore::eventRow, roomId, after, limit);
         return new Events(events, events.isEmpty() ? after : events.getLast().sequence());
     }
 
@@ -306,13 +345,17 @@ class StudioStore {
     }
 
     @Transactional
-    public Decision propose(Actor actor, String roomId, String summary, String criteria) {
+    public Decision propose(Actor actor, String roomId, String summary, String criteria, String requestKey) {
         lock();
         Room room = room(actor, roomId);
         if (!actor.human()) {
             requireRunning(room);
         }
-        String decisionId = id();
+        Creation creation = reserveCreation(actor, roomId, "decision.proposed", requestKey, List.of(summary, criteria));
+        String decisionId = creation.id();
+        if (creation.replayed()) {
+            return decision(roomId, decisionId);
+        }
         db.update("""
             INSERT INTO studio_decisions(id, room_id, proposer_session_id, summary, criteria, status, created_at)
             VALUES (?, ?, ?, ?, ?, 'PROPOSED', ?)
@@ -368,11 +411,18 @@ class StudioStore {
 
     @Transactional
     public Task assign(Actor actor, String roomId, String decisionId, String title, String description,
-                       String assigneeSessionId, long epoch, List<String> dependencies) {
+                       String assigneeSessionId, long epoch, List<String> dependencies, String requestKey) {
         lock();
         Room room = room(actor, roomId);
         requireRunning(room);
         requireLeader(actor, room, epoch);
+        var fields = new ArrayList<>(List.of(decisionId, title, description, assigneeSessionId, Long.toString(epoch)));
+        fields.addAll(dependencies.stream().sorted().toList());
+        Creation creation = reserveCreation(actor, roomId, "task.assigned", requestKey, fields);
+        String taskId = creation.id();
+        if (creation.replayed()) {
+            return taskRecord(roomId, taskId);
+        }
         Decision decision = decision(roomId, decisionId);
         expect(decision.status(), "APPROVED", "A human must approve the decision before assignment");
         requireAgentMember(roomId, assigneeSessionId);
@@ -381,7 +431,6 @@ class StudioStore {
                 SELECT id FROM studio_tasks WHERE room_id = ? AND id = ? AND status <> 'CANCELLED'
                 """, "Predecessor task", roomId, dependencyId);
         }
-        String taskId = id();
         db.update("""
             INSERT INTO studio_tasks(id, room_id, decision_id, assignee_session_id, title, description, status, created_at)
             VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', ?)
@@ -393,6 +442,39 @@ class StudioStore {
         notifyIfReady(actor, roomId, task);
         event(actor, roomId, "task.assigned", taskId);
         return task;
+    }
+
+    private record Creation(String id, boolean replayed) {}
+
+    // Call under the write lock. The reservation and its entity commit or roll back together.
+    private Creation reserveCreation(Actor actor, String roomId, String operation, String key, List<String> fields) {
+        if (key == null) {
+            return new Creation(id(), false);
+        }
+        String actorId = actor.owner() ? "owner" : actor.sessionId();
+        var payload = new StringBuilder();
+        for (String field : fields) {
+            payload.append(field.length()).append(':').append(field);
+        }
+        String payloadHash = hash(payload.toString());
+        String previous = first("""
+            SELECT entity_id, payload_hash FROM studio_creation_requests
+            WHERE room_id = ? AND actor_id = ? AND operation = ? AND request_key = ?
+            """, (r, i) -> {
+                if (!payloadHash.equals(r.getString("payload_hash"))) {
+                    throw error(HttpStatus.CONFLICT, "Idempotency key was used with a different request");
+                }
+                return r.getString("entity_id");
+            }, roomId, actorId, operation, key);
+        if (previous != null) {
+            return new Creation(previous, true);
+        }
+        String entityId = id();
+        db.update("""
+            INSERT INTO studio_creation_requests(room_id, actor_id, operation, request_key, payload_hash, entity_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """, roomId, actorId, operation, key, payloadHash, entityId);
+        return new Creation(entityId, false);
     }
 
     @Transactional
@@ -577,14 +659,14 @@ class StudioStore {
 
     List<AttemptHistory> attempts(Actor actor, String roomId, String taskId) {
         task(actor, roomId, taskId);
-        return db.query("SELECT " + ATTEMPT_FIELDS + " FROM studio_attempts a " + ATTEMPT_JOINS
-                + "WHERE a.task_id = ? ORDER BY a.claimed_at DESC, a.id",
+        return db.query(ATTEMPT_HISTORY_SELECT + "WHERE a.task_id = ? ORDER BY a.claimed_at DESC, a.id",
             (r, i) -> attemptHistoryRow(r), taskId);
     }
 
     private void notifyIfReady(Actor actor, String roomId, Task task) {
         if (dependenciesFinalized(task.id())) {
-            insertMessage(actor, roomId, task.assigneeSessionId(), "task.assigned", task.title(), task.id(), task.decisionId());
+            insertMessage(actor, roomId, task.assigneeSessionId(), "task.assigned", task.title(),
+                task.id(), task.decisionId(), null);
         }
     }
 
@@ -606,8 +688,16 @@ class StudioStore {
         Task task = taskRecord(roomId, taskId);
         Review review = task.review();
         Ci ci = task.ci();
-        if ((review != null && "FAIL".equals(review.outcome())) || (ci != null && "FAIL".equals(ci.outcome()))) {
+        boolean reviewFailed = review != null && "FAIL".equals(review.outcome());
+        if (reviewFailed || (ci != null && "FAIL".equals(ci.outcome()))) {
             updateTask(actor, roomId, taskId, "CHANGES_REQUESTED", "task.changes_requested");
+            String feedback = reviewFailed ? "Independent review failed: " + review.evidence() : "CI failed: " + ci.evidence();
+            String url = reviewFailed ? review.ciUrl() : ci.ciUrl();
+            if (url != null) {
+                feedback += "\n" + url;
+            }
+            insertMessage(actor, roomId, task.assigneeSessionId(), "task.changes_requested", feedback,
+                taskId, task.decisionId(), task.attempt());
         } else if (review != null && ci != null) {
             updateTask(actor, roomId, taskId, "VERIFIED", "task.verified");
         }
@@ -616,6 +706,8 @@ class StudioStore {
     private void retire(Attempt attempt) {
         db.update("UPDATE studio_attempts SET retired_at = ? WHERE id = ?", now(), attempt.id());
         db.update("DELETE FROM studio_active_attempts WHERE attempt_id = ?", attempt.id());
+        db.update("UPDATE studio_messages SET acknowledged_at = ? WHERE attempt_id = ? AND acknowledged_at IS NULL",
+            now(), attempt.id());
     }
 
     private void updateTask(Actor actor, String roomId, String taskId, String status, String eventType) {
@@ -624,14 +716,14 @@ class StudioStore {
     }
 
     private String insertMessage(Actor actor, String roomId, String targetSessionId, String kind, String text,
-                                 String taskId, String decisionId) {
+                                 String taskId, String decisionId, Attempt attempt) {
         String messageId = id();
         db.update("""
             INSERT INTO studio_messages(id, room_id, sender_session_id, sender_name, target_session_id, kind, text,
-                                        task_id, decision_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        task_id, decision_id, created_at, attempt_id, commit_sha)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, messageId, roomId, actor.sessionId(), actor.displayName(), targetSessionId, kind, text, taskId,
-                decisionId, now());
+                decisionId, now(), attempt == null ? null : attempt.id(), attempt == null ? null : attempt.commitSha());
         event(actor, roomId, "message.created", messageId);
         return messageId;
     }
@@ -802,13 +894,20 @@ class StudioStore {
     private static Message messageRow(ResultSet r, int i) throws SQLException {
         return new Message(r.getLong("sequence"), r.getString("id"), r.getString("room_id"), r.getString("sender_session_id"),
             r.getString("sender_name"), r.getString("target_session_id"), r.getString("kind"), r.getString("text"),
-            r.getString("task_id"), r.getString("decision_id"), r.getString("created_at"), r.getString("acknowledged_at"));
+            r.getString("task_id"), r.getString("decision_id"), r.getString("created_at"), r.getString("acknowledged_at"),
+            r.getString("attempt_id"), r.getString("commit_sha"));
     }
 
     private static Decision decisionRow(ResultSet r, int i) throws SQLException {
         return new Decision(r.getString("id"), r.getString("proposer_session_id"), r.getString("summary"),
             r.getString("criteria"), r.getString("status"), r.getString("created_at"), r.getString("approved_at"),
             r.getString("vetoed_at"), r.getString("veto_reason"));
+    }
+
+    private static Event eventRow(ResultSet r, int i) throws SQLException {
+        return new Event(r.getLong("sequence"), r.getString("room_id"), r.getString("type"),
+            r.getString("entity_id"), r.getString("actor_session_id"), r.getString("actor_kind"),
+            r.getString("created_at"));
     }
 
     private static AttemptHistory attemptHistoryRow(ResultSet r) throws SQLException {

@@ -49,9 +49,73 @@ npm run dev --prefix web
 4. Worker 認領後在自己的 Git 工作目錄開發，提交 commit SHA 與執行證據。同一 Session 跨 Room 同時只能持有一個執行中的任務。
 5. 其他 Session 針對同一個 commit 做獨立審查，額外附上 CI 結果。Leader 驗收後由 Human 確認結案。若更換 Leader，既有工作仍保留，舊任期的派工或驗收請求會被拒絕。
 
-## Claude Connector
+若提交後審查或 CI 失敗，Worker 重連後可用 `read_inbox` 取得退修原因、attempt 與 commit SHA，再用 `task_status` 核對結果。Claude Code Channels 也會提示這筆退修。新嘗試開始或任務改派後，舊的退修通知會從待收清單移除。
 
-Connector 在使用 Claude 的電腦上執行，透過 MCP 呼叫 Room API。Claude Desktop 可主動加入、讀取訊息和操作工作流程。可用的 Claude Code CLI Channels 也能在已啟動的客戶端推送定向訊息與派工通知。安裝方式、客戶端設定、手動收件與 Channels 的版本限制請看 [Connector 說明](connector/README.md)。
+透過 MCP 提案或派工時，可在第一次呼叫 `propose_decision` 或 `assign_task` 前選定一個 `idempotencyKey`。如果回應中斷，重送相同參數與 key 即可取得原本的決策或任務。HTTP 客戶端使用 `Idempotency-Key` header。Web 介面會在同一個 Room 畫面重送未改動的表單時沿用原 key。
+
+## 連線 Codex 與 Claude
+
+在執行 AI 客戶端的電腦安裝 Node.js 22 以上，並從專案根目錄安裝 Connector：
+
+```sh
+npm ci --prefix connector
+umask 077
+mkdir -p .studio
+```
+
+以下設定假設 Studio 跑在同一台電腦的 `http://127.0.0.1:3000`。從另一台電腦連線時，將 `CLAUDE_CONNECT_URL` 換成客戶端可存取的 Studio HTTPS 地址。
+
+### Codex CLI
+
+```sh
+codex mcp add claude-connect \
+  --env CLAUDE_CONNECT_URL=http://127.0.0.1:3000 \
+  --env "CLAUDE_CONNECT_SESSION_FILE=$PWD/.studio/codex-session.json" \
+  -- "$(command -v node)" "$PWD/connector/index.js"
+```
+
+重新開啟 Codex，用 `/mcp` 確認工具已載入。
+
+### Claude Code CLI
+
+```sh
+claude mcp add --transport stdio --scope local claude-connect \
+  --env CLAUDE_CONNECT_URL=http://127.0.0.1:3000 \
+  --env "CLAUDE_CONNECT_SESSION_FILE=$PWD/.studio/claude-code-session.json" \
+  -- "$(command -v node)" "$PWD/connector/index.js"
+claude mcp list
+```
+
+`--scope local` 將設定套用到目前專案及你的帳號。重新開啟 Claude Code 後即可使用 MCP 工具。若需要讓已開啟的 Claude Code 即時收到定向訊息及派工，另可使用 Channels 啟動方式。 [Claude Code Channels 設定](connector/README.md#claude-code-channels)
+
+### Claude Desktop Chat
+
+開啟 **Settings → Developer → Edit Config**，把以下項目合併到既有設定。改用本機絕對路徑，並確認 Session 檔的上層目錄已建立。
+
+```json
+{
+  "mcpServers": {
+    "claude-connect": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/claude-connect/connector/index.js"],
+      "env": {
+        "CLAUDE_CONNECT_URL": "http://127.0.0.1:3000",
+        "CLAUDE_CONNECT_SESSION_FILE": "/absolute/path/to/claude-connect/.studio/claude-desktop-session.json"
+      }
+    }
+  }
+}
+```
+
+完全結束並重啟 Claude Desktop 以載入工具。
+
+### 加入 Room
+
+在 Web 建立 Room 並點 **Invite session**。請 AI 呼叫 `join_room`，提供邀請碼和顯示名稱。加入後可用 `room_status` 查看 Room、`reply` 發言，或用 `read_inbox` 與 `ack_inbox` 處理指派。每個獨立 Session 使用自己的邀請碼和身分檔。 [Connector 完整說明](connector/README.md)
+
+## 匯出 Room 歷史
+
+在 Room 的 **Monitor → Activity** 點 **Download history**，即可下載 `room-<roomId>.json`。檔案包含 Room 成員、完整共用對話、決策、任務、每次嘗試的審查與 CI 證據，以及 Room 事件。歷史匯出使用和 Room 頁面相同的存取權限，適合交付存檔或離線查閱。
 
 ## CI 證據
 
@@ -78,6 +142,8 @@ npm test --prefix connector
 另有 `node scripts/smoke.mjs` 可對**專用測試實例**執行完整 HTTP 工作流程。設定 `STUDIO_URL`、`STUDIO_OWNER_TOKEN`，以及選填的 `STUDIO_CI_TOKEN`。它會建立測試 Project、Room、Session 和任務，並驗證權限、定向收件、跨 Room 認領、Leader 交接、退回重做和交付。測試會在臨時 Git repo 建立失敗和修正兩個實際 commit，執行對應檢查，並模擬外部 CI 回報。
 
 ## 上游參考
+
+下一版的功能建議、上游實作對照與驗收情境整理在[協作架構評估](docs/architecture-review.md)。
 
 - [Warren](https://github.com/Dymyt-ry/warren) 的 Session 定址、離線收件與送達確認。
 - [claude-chat](https://github.com/vikrantjain/claude-chat) 和 [Anthropic fakechat](https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/fakechat) 的 Claude Code Channels 通訊路徑。

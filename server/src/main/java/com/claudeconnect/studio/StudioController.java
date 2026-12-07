@@ -8,7 +8,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -27,6 +31,7 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping("/api")
 class StudioController {
     private static final String AUTH = "Authorization";
+    private static final String REQUEST_KEY = "Idempotency-Key";
     private static final String ROOM = "/rooms/{roomId}";
     private static final String TASK = ROOM + "/tasks/{taskId}";
     private static final Map<String, Boolean> OK = Map.of("ok", true);
@@ -74,6 +79,18 @@ class StudioController {
         return store.snapshot(actor(auth), roomId);
     }
 
+    @GetMapping(value = ROOM + "/export", produces = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<RoomExport> exportRoom(@RequestHeader(value = AUTH, required = false) String auth,
+                                         @PathVariable String roomId) {
+        RoomExport history = store.exportRoom(actor(auth), roomId);
+        ContentDisposition attachment = ContentDisposition.attachment()
+            .filename("room-" + history.room().id() + ".json").build();
+        return ResponseEntity.ok()
+            .cacheControl(CacheControl.noStore())
+            .header(HttpHeaders.CONTENT_DISPOSITION, attachment.toString())
+            .body(history);
+    }
+
     @PostMapping(ROOM + "/invites")
     ResponseEntity<Invite> invite(@RequestHeader(value = AUTH, required = false) String auth, @PathVariable String roomId,
                                   @RequestBody(required = false) Map<String, Object> body) {
@@ -104,20 +121,18 @@ class StudioController {
 
     @PostMapping(ROOM + "/messages")
     Message message(@RequestHeader(value = AUTH, required = false) String auth,
-                    @RequestHeader(value = "Idempotency-Key", required = false) String key,
+                    @RequestHeader(value = REQUEST_KEY, required = false) String key,
                     @PathVariable String roomId, @RequestBody Map<String, Object> body) {
-        if (key != null && (key.isBlank() || key.length() > 100)) {
-            throw bad("Idempotency-Key must contain 1 to 100 characters");
-        }
         return store.message(actor(auth), roomId, required(body, "text", 20_000),
-            optional(body, "targetSessionId", 36), key);
+            optional(body, "targetSessionId", 36), requestKey(key));
     }
 
     @GetMapping("/inbox")
     Inbox inbox(@RequestHeader(value = AUTH, required = false) String auth,
-                @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "100") int limit) {
+                @RequestParam(defaultValue = "0") long after, @RequestParam(defaultValue = "100") int limit,
+                @RequestParam(defaultValue = "false") boolean includeTaskFeedback) {
         validatePage(after, limit);
-        return store.inbox(actor(auth), after, limit);
+        return store.inbox(actor(auth), after, limit, includeTaskFeedback);
     }
 
     @PostMapping("/inbox/{messageId}/ack")
@@ -154,8 +169,10 @@ class StudioController {
 
     @PostMapping(ROOM + "/decisions")
     Decision propose(@RequestHeader(value = AUTH, required = false) String auth, @PathVariable String roomId,
+                     @RequestHeader(value = REQUEST_KEY, required = false) String key,
                      @RequestBody Map<String, Object> body) {
-        return store.propose(actor(auth), roomId, required(body, "summary", 4000), required(body, "criteria", 8000));
+        return store.propose(actor(auth), roomId, required(body, "summary", 4000), required(body, "criteria", 8000),
+            requestKey(key));
     }
 
     @PostMapping(ROOM + "/decisions/{decisionId}/approve")
@@ -172,9 +189,11 @@ class StudioController {
 
     @PostMapping(ROOM + "/tasks")
     Task assign(@RequestHeader(value = AUTH, required = false) String auth, @PathVariable String roomId,
+                @RequestHeader(value = REQUEST_KEY, required = false) String key,
                 @RequestBody Map<String, Object> body) {
         return store.assign(actor(auth), roomId, required(body, "decisionId", 36), required(body, "title", 200),
-            required(body, "description", 8000), required(body, "assigneeSessionId", 36), epoch(body, true), dependencies(body));
+            required(body, "description", 8000), required(body, "assigneeSessionId", 36), epoch(body, true),
+            dependencies(body), requestKey(key));
     }
 
     @GetMapping(TASK)
@@ -264,6 +283,13 @@ class StudioController {
         if (after < 0 || limit < 1 || limit > 250) {
             throw bad("after must be nonnegative and limit must be between 1 and 250");
         }
+    }
+
+    private static String requestKey(String key) {
+        if (key != null && (key.isBlank() || key.length() > 100)) {
+            throw bad("Idempotency-Key must contain 1 to 100 characters");
+        }
+        return key;
     }
 
     private static String required(Map<String, Object> body, String key, int max) {

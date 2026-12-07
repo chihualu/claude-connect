@@ -134,6 +134,10 @@ CREATE TABLE IF NOT EXISTS studio_messages (
 CREATE INDEX IF NOT EXISTS studio_messages_room_sequence ON studio_messages(room_id, sequence);
 CREATE INDEX IF NOT EXISTS studio_messages_inbox_sequence ON studio_messages(target_session_id, sequence);
 
+ALTER TABLE studio_messages ADD COLUMN IF NOT EXISTS attempt_id VARCHAR(36) REFERENCES studio_attempts(id);
+ALTER TABLE studio_messages ADD COLUMN IF NOT EXISTS commit_sha VARCHAR(64);
+CREATE UNIQUE INDEX IF NOT EXISTS studio_messages_attempt_kind ON studio_messages(attempt_id, kind);
+
 CREATE TABLE IF NOT EXISTS studio_message_requests (
     room_id VARCHAR(36) NOT NULL REFERENCES studio_rooms(id),
     actor_id VARCHAR(36) NOT NULL,
@@ -153,3 +157,13 @@ CREATE TABLE IF NOT EXISTS studio_events (
 );
 
 CREATE INDEX IF NOT EXISTS studio_events_room_sequence ON studio_events(room_id, sequence);
+
+CREATE TABLE IF NOT EXISTS studio_creation_requests (
+    room_id VARCHAR(36) NOT NULL REFERENCES studio_rooms(id),
+    actor_id VARCHAR(36) NOT NULL,
+    operation VARCHAR(32) NOT NULL,
+    request_key VARCHAR(100) NOT NULL,
+    payload_hash CHAR(64) NOT NULL,
+    entity_id VARCHAR(36) NOT NULL,
+    PRIMARY KEY (room_id, actor_id, operation, request_key)
+);
