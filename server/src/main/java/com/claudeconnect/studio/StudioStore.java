@@ -11,10 +11,13 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
@@ -43,6 +46,8 @@ class StudioStore {
         LEFT JOIN studio_reviews rv ON rv.attempt_id = a.id
         LEFT JOIN studio_ci_checks ci ON ci.attempt_id = a.id
         """;
+    private static final String ATTEMPT_HISTORY_SELECT = "SELECT a.task_id, " + ATTEMPT_FIELDS
+        + " FROM studio_attempts a " + ATTEMPT_JOINS;
     private static final String TASK_SELECT = "SELECT t.*, " + ATTEMPT_FIELDS + ", " + """
                (SELECT ARRAY_AGG(d.dependency_task_id ORDER BY d.dependency_task_id)
                 FROM studio_task_dependencies d WHERE d.task_id = t.id) AS depends_on_task_ids
@@ -138,19 +143,54 @@ class StudioStore {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public RoomSnapshot snapshot(Actor actor, String roomId) {
         Room room = room(actor, roomId);
-        List<Session> sessions = db.query("""
-            SELECT s.* FROM studio_sessions s JOIN studio_room_members m ON s.id = m.session_id
-            WHERE m.room_id = ? ORDER BY s.created_at, s.id
-            """, StudioStore::sessionRow, roomId);
         List<Message> messages = db.query("""
             SELECT * FROM (SELECT * FROM studio_messages WHERE room_id = ? AND kind = 'chat.message'
             ORDER BY sequence DESC LIMIT 300) recent ORDER BY sequence
             """, StudioStore::messageRow, roomId);
-        List<Decision> decisions = db.query("SELECT * FROM studio_decisions WHERE room_id = ? ORDER BY created_at, id",
+        return new RoomSnapshot(room, roomSessions(roomId), messages, roomDecisions(roomId), roomTasks(roomId));
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public RoomExport exportRoom(Actor actor, String roomId) {
+        Room room = room(actor, roomId);
+        String exportedAt = now();
+        List<Message> messages = db.query("""
+            SELECT * FROM studio_messages WHERE room_id = ? AND kind = 'chat.message' ORDER BY sequence
+            """, StudioStore::messageRow, roomId);
+        Map<String, List<AttemptHistory>> histories = db.query(ATTEMPT_HISTORY_SELECT + """
+            JOIN studio_tasks t ON t.id = a.task_id
+            WHERE t.room_id = ? ORDER BY a.claimed_at DESC, a.id
+            """, rows -> {
+                Map<String, List<AttemptHistory>> result = new HashMap<>();
+                while (rows.next()) {
+                    result.computeIfAbsent(rows.getString("task_id"), id -> new ArrayList<>())
+                        .add(attemptHistoryRow(rows));
+                }
+                return result;
+            }, roomId);
+        List<ExportTask> tasks = roomTasks(roomId).stream()
+            .map(task -> new ExportTask(task, histories.getOrDefault(task.id(), List.of())))
+            .toList();
+        List<Event> history = db.query("SELECT * FROM studio_events WHERE room_id = ? ORDER BY sequence",
+            StudioStore::eventRow, roomId);
+        return new RoomExport(1, exportedAt, room, roomSessions(roomId), messages, roomDecisions(roomId), tasks, history);
+    }
+
+    private List<Session> roomSessions(String roomId) {
+        return db.query("""
+            SELECT s.* FROM studio_sessions s JOIN studio_room_members m ON s.id = m.session_id
+            WHERE m.room_id = ? ORDER BY s.created_at, s.id
+            """, StudioStore::sessionRow, roomId);
+    }
+
+    private List<Decision> roomDecisions(String roomId) {
+        return db.query("SELECT * FROM studio_decisions WHERE room_id = ? ORDER BY created_at, id",
             StudioStore::decisionRow, roomId);
-        List<Task> tasks = db.query(TASK_SELECT + "WHERE t.room_id = ? ORDER BY t.created_at, t.id",
+    }
+
+    private List<Task> roomTasks(String roomId) {
+        return db.query(TASK_SELECT + "WHERE t.room_id = ? ORDER BY t.created_at, t.id",
             StudioStore::taskRow, roomId);
-        return new RoomSnapshot(room, sessions, messages, decisions, tasks);
     }
 
     @Transactional
@@ -271,9 +311,7 @@ class StudioStore {
         room(actor, roomId);
         List<Event> events = db.query("""
             SELECT * FROM studio_events WHERE room_id = ? AND sequence > ? ORDER BY sequence LIMIT ?
-            """, (r, i) -> new Event(r.getLong("sequence"), r.getString("room_id"), r.getString("type"),
-                r.getString("entity_id"), r.getString("actor_session_id"), r.getString("actor_kind"),
-                r.getString("created_at")), roomId, after, limit);
+            """, StudioStore::eventRow, roomId, after, limit);
         return new Events(events, events.isEmpty() ? after : events.getLast().sequence());
     }
 
@@ -577,8 +615,7 @@ class StudioStore {
 
     List<AttemptHistory> attempts(Actor actor, String roomId, String taskId) {
         task(actor, roomId, taskId);
-        return db.query("SELECT " + ATTEMPT_FIELDS + " FROM studio_attempts a " + ATTEMPT_JOINS
-                + "WHERE a.task_id = ? ORDER BY a.claimed_at DESC, a.id",
+        return db.query(ATTEMPT_HISTORY_SELECT + "WHERE a.task_id = ? ORDER BY a.claimed_at DESC, a.id",
             (r, i) -> attemptHistoryRow(r), taskId);
     }
 
@@ -809,6 +846,12 @@ class StudioStore {
         return new Decision(r.getString("id"), r.getString("proposer_session_id"), r.getString("summary"),
             r.getString("criteria"), r.getString("status"), r.getString("created_at"), r.getString("approved_at"),
             r.getString("vetoed_at"), r.getString("veto_reason"));
+    }
+
+    private static Event eventRow(ResultSet r, int i) throws SQLException {
+        return new Event(r.getLong("sequence"), r.getString("room_id"), r.getString("type"),
+            r.getString("entity_id"), r.getString("actor_session_id"), r.getString("actor_kind"),
+            r.getString("created_at"));
     }
 
     private static AttemptHistory attemptHistoryRow(ResultSet r) throws SQLException {

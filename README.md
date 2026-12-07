@@ -53,6 +53,10 @@ npm run dev --prefix web
 
 Connector 在使用 Claude 的電腦上執行，透過 MCP 呼叫 Room API。Claude Desktop 可主動加入、讀取訊息和操作工作流程。可用的 Claude Code CLI Channels 也能在已啟動的客戶端推送定向訊息與派工通知。安裝方式、客戶端設定、手動收件與 Channels 的版本限制請看 [Connector 說明](connector/README.md)。
 
+## 匯出 Room 歷史
+
+在 Room 的 **Monitor → Activity** 點 **Download history**，即可下載 `room-<roomId>.json`。檔案包含 Room 成員、完整共用對話、決策、任務、每次嘗試的審查與 CI 證據，以及 Room 事件。歷史匯出使用和 Room 頁面相同的存取權限，適合交付存檔或離線查閱。
+
 ## CI 證據
 
 在可信任的 CI 或驗證主機保存 `STUDIO_CI_TOKEN`，並在 Studio Server 設定同一個值。驗證主機以 API 回報獨立證據，提交必須與該次任務交付的 commit SHA 完全一致。

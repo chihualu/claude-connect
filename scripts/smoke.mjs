@@ -174,6 +174,40 @@ async function main() {
   assert.ok(nextPage.nextCursor > firstPage.nextCursor);
   console.log("PASS Approval gate, cross-room claim, leader fencing, pause, failed review, fresh attempt, same-SHA CI and Human completion");
   console.log("PASS Human guest permissions, dependency notification gate, veto and active-slot release");
+
+  const exportPath = room(roomA) + "/export";
+  await request(exportPath, { token: null, rejected: true });
+  await request(room(roomB) + "/export", { token: guest.token, rejected: true });
+  const earlierMessage = "This is shared discussion";
+  await postB("/messages", { text: "Different room export sentinel" });
+  for (let index = 0; index < 301; index++) {
+    await postA("/messages", { text: `Export history item ${index}` });
+  }
+  const snapshot = await request(room(roomA), { token: guest.token });
+  assert.ok(!snapshot.messages.some(message => message.text === earlierMessage), "Live snapshot should omit the old message");
+  const response = await fetch(new URL(exportPath, base), {
+    headers: { Authorization: `Bearer ${guest.token}` },
+    signal: AbortSignal.timeout(15000),
+  });
+  assert.ok(response.ok, `Export returned HTTP ${response.status}`);
+  assert.equal(response.headers.get("content-disposition"), `attachment; filename="room-${roomA.id}.json"`);
+  assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+  const rawExport = await response.text();
+  const exported = JSON.parse(rawExport);
+  assert.equal(exported.schemaVersion, 1);
+  assert.equal(exported.room.id, roomA.id);
+  assert.ok(exported.messages.some(message => message.text === earlierMessage));
+  assert.equal(exported.messages.at(-1).text, "Export history item 300");
+  assert.ok(exported.messages.every((message, index, messages) =>
+    message.kind === "chat.message" && message.roomId === roomA.id && (index === 0 || message.sequence > messages[index - 1].sequence)));
+  assert.ok(exported.events.every((event, index, events) =>
+    event.roomId === roomA.id && (index === 0 || event.sequence > events[index - 1].sequence)));
+  assert.ok(exported.decisions.some(row => row.id === decision.id && row.status === "APPROVED"));
+  const exportedTask = exported.tasks.find(row => row.id === task.id);
+  assert.equal(exportedTask.status, "FINALIZED");
+  assert.deepEqual(exportedTask.attemptHistory, history);
+  assert.ok([owner, worker.token, guestInvite.code, "Different room export sentinel"].every(value => !rawExport.includes(value)));
+  console.log("PASS authenticated export, Room isolation, full message history, and retained review and CI evidence");
   console.log(`Smoke run complete: ${prefix}`);
 }
 

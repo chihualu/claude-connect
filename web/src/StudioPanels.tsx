@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from 'react'
-import { ArrowRight, Check, CirclePause, CirclePlay, ClipboardList, Crown, DoorOpen, LibraryBig, MessageSquare, Send, Users } from 'lucide-react'
-import { isOwner, online, timeLabel, type Decision, type Identity, type Invite, type RoomSnapshot, type Session, type StudioEvent } from './api'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowRight, Check, CirclePause, CirclePlay, ClipboardList, Crown, DoorOpen, Download, LibraryBig, MessageSquare, Send, Users } from 'lucide-react'
+import { fetchRoomHistory, isOwner, online, timeLabel, type Decision, type Identity, type Invite, type RoomSnapshot, type Session, type StudioEvent } from './api'
 import { agentArea } from './Office'
 import { areas, type AreaId } from './officeArt'
 
@@ -197,7 +197,46 @@ export function OfficeSidebar({ snapshot, area, selectedSession, owner, busy, mu
   </aside>
 }
 
-export function MonitorView({ snapshot, events }: { snapshot: RoomSnapshot; events: StudioEvent[] }) {
+export function MonitorView({ snapshot, events, token }: { snapshot: RoomSnapshot; events: StudioEvent[]; token: string }) {
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const exportRequest = useRef<AbortController | null>(null)
+  const roomId = snapshot.room.id
+
+  useEffect(() => () => exportRequest.current?.abort(), [])
+
+  async function downloadHistory() {
+    if (exportRequest.current) return
+    const request = new AbortController()
+    exportRequest.current = request
+    setExporting(true)
+    setExportError('')
+
+    try {
+      const history = await fetchRoomHistory(token, roomId, request.signal)
+      if (request.signal.aborted) return
+
+      const url = URL.createObjectURL(history)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'room-' + roomId + '.json'
+      document.body.append(link)
+      try {
+        link.click()
+      } finally {
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    } catch (error) {
+      if (!request.signal.aborted) {
+        setExportError(error instanceof Error ? error.message : 'The room history could not be downloaded.')
+      }
+    } finally {
+      exportRequest.current = null
+      if (!request.signal.aborted) setExporting(false)
+    }
+  }
+
   return <div className="view-grid">
     <section className="panel">
       <header className="panel-head"><Users size={17} /><h3>Sessions</h3><span className="panel-count">{snapshot.sessions.length}</span></header>
@@ -211,8 +250,14 @@ export function MonitorView({ snapshot, events }: { snapshot: RoomSnapshot; even
     </section>
 
     <section className="panel">
-      <header className="panel-head"><LibraryBig size={17} /><h3>Activity</h3><span className="panel-count">{events.length}</span></header>
+      <header className="panel-head">
+        <LibraryBig size={17} /><h3>Activity</h3><span className="panel-count">{events.length}</span>
+        <button className="button small" type="button" disabled={exporting} aria-busy={exporting} onClick={() => void downloadHistory()}>
+          <Download size={14} aria-hidden="true" />{exporting ? 'Preparing download…' : 'Download history'}
+        </button>
+      </header>
       <div className="panel-content event-feed">
+        {exportError && <p className="notice error" role="alert">Download failed. {exportError}</p>}
         {events.length === 0 && <Empty>Room activity will appear here.</Empty>}
         {[...events].reverse().map((event, index) => <div className="event-row" key={event.id ?? event.sequence ?? index}>
           <span className="member-light online" />

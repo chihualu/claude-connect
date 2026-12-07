@@ -305,7 +305,7 @@ function RoomStudio({ token, identity, room, project, onCreate, connectionForm }
         ? <ChatView snapshot={snapshot} identity={identity} mutate={mutate} busy={busy} target={target} setTarget={setTarget} />
         : tab === 'Tasks'
           ? <TasksView snapshot={snapshot} identity={identity} token={token} mutate={mutate} busy={busy} />
-          : <MonitorView snapshot={snapshot} events={events} />)}
+          : <MonitorView snapshot={snapshot} events={events} token={token} />)}
     {invite && <Modal title="Session invite" close={() => setInvite(null)}>
       <div className="stack">
         <p className="muted compact-copy">{invite.kind === 'human' ? 'Use this one-time code under Use a room invite on the dashboard.' : 'Use this one-time code to join from Claude Desktop.'}</p>

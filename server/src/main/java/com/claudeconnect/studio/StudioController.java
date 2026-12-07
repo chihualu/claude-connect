@@ -8,7 +8,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -72,6 +76,18 @@ class StudioController {
     @GetMapping(ROOM)
     RoomSnapshot snapshot(@RequestHeader(value = AUTH, required = false) String auth, @PathVariable String roomId) {
         return store.snapshot(actor(auth), roomId);
+    }
+
+    @GetMapping(value = ROOM + "/export", produces = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<RoomExport> exportRoom(@RequestHeader(value = AUTH, required = false) String auth,
+                                         @PathVariable String roomId) {
+        RoomExport history = store.exportRoom(actor(auth), roomId);
+        ContentDisposition attachment = ContentDisposition.attachment()
+            .filename("room-" + history.room().id() + ".json").build();
+        return ResponseEntity.ok()
+            .cacheControl(CacheControl.noStore())
+            .header(HttpHeaders.CONTENT_DISPOSITION, attachment.toString())
+            .body(history);
     }
 
     @PostMapping(ROOM + "/invites")

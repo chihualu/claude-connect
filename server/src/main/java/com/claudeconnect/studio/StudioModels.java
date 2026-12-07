@@ -1,5 +1,6 @@
 package com.claudeconnect.studio;
 
+import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import java.util.List;
 
 final class StudioModels {
@@ -48,4 +49,7 @@ final class StudioModels {
     record Events(List<Event> events, long nextCursor) {}
     record RoomSnapshot(Room room, List<Session> sessions, List<Message> messages, List<Decision> decisions,
                         List<Task> tasks) {}
+    record ExportTask(@JsonUnwrapped Task task, List<AttemptHistory> attemptHistory) {}
+    record RoomExport(int schemaVersion, String exportedAt, Room room, List<Session> sessions, List<Message> messages,
+                      List<Decision> decisions, List<ExportTask> tasks, List<Event> events) {}
 }
