@@ -49,9 +49,65 @@ npm run dev --prefix web
 4. Worker 認領後在自己的 Git 工作目錄開發，提交 commit SHA 與執行證據。同一 Session 跨 Room 同時只能持有一個執行中的任務。
 5. 其他 Session 針對同一個 commit 做獨立審查，額外附上 CI 結果。Leader 驗收後由 Human 確認結案。若更換 Leader，既有工作仍保留，舊任期的派工或驗收請求會被拒絕。
 
-## Claude Connector
+## 連線 Codex 與 Claude
 
-Connector 在使用 Claude 的電腦上執行，透過 MCP 呼叫 Room API。Claude Desktop 可主動加入、讀取訊息和操作工作流程。可用的 Claude Code CLI Channels 也能在已啟動的客戶端推送定向訊息與派工通知。安裝方式、客戶端設定、手動收件與 Channels 的版本限制請看 [Connector 說明](connector/README.md)。
+在執行 AI 客戶端的電腦安裝 Node.js 22 以上，並從專案根目錄安裝 Connector：
+
+```sh
+npm ci --prefix connector
+umask 077
+mkdir -p .studio
+```
+
+以下設定假設 Studio 跑在同一台電腦的 `http://127.0.0.1:3000`。從另一台電腦連線時，將 `CLAUDE_CONNECT_URL` 換成客戶端可存取的 Studio HTTPS 地址。
+
+### Codex CLI
+
+```sh
+codex mcp add claude-connect \
+  --env CLAUDE_CONNECT_URL=http://127.0.0.1:3000 \
+  --env "CLAUDE_CONNECT_SESSION_FILE=$PWD/.studio/codex-session.json" \
+  -- "$(command -v node)" "$PWD/connector/index.js"
+```
+
+重新開啟 Codex，用 `/mcp` 確認工具已載入。
+
+### Claude Code CLI
+
+```sh
+claude mcp add --transport stdio --scope local claude-connect \
+  --env CLAUDE_CONNECT_URL=http://127.0.0.1:3000 \
+  --env "CLAUDE_CONNECT_SESSION_FILE=$PWD/.studio/claude-code-session.json" \
+  -- "$(command -v node)" "$PWD/connector/index.js"
+claude mcp list
+```
+
+`--scope local` 將設定套用到目前專案及你的帳號。重新開啟 Claude Code 後即可使用 MCP 工具。若需要讓已開啟的 Claude Code 即時收到定向訊息及派工，另可使用 Channels 啟動方式。 [Claude Code Channels 設定](connector/README.md#claude-code-channels)
+
+### Claude Desktop Chat
+
+開啟 **Settings → Developer → Edit Config**，把以下項目合併到既有設定。改用本機絕對路徑，並確認 Session 檔的上層目錄已建立。
+
+```json
+{
+  "mcpServers": {
+    "claude-connect": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/claude-connect/connector/index.js"],
+      "env": {
+        "CLAUDE_CONNECT_URL": "http://127.0.0.1:3000",
+        "CLAUDE_CONNECT_SESSION_FILE": "/absolute/path/to/claude-connect/.studio/claude-desktop-session.json"
+      }
+    }
+  }
+}
+```
+
+完全結束並重啟 Claude Desktop 以載入工具。
+
+### 加入 Room
+
+在 Web 建立 Room 並點 **Invite session**。請 AI 呼叫 `join_room`，提供邀請碼和顯示名稱。加入後可用 `room_status` 查看 Room、`reply` 發言，或用 `read_inbox` 與 `ack_inbox` 處理指派。每個獨立 Session 使用自己的邀請碼和身分檔。 [Connector 完整說明](connector/README.md)
 
 ## 匯出 Room 歷史
 
