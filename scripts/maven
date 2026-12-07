@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cache="${STUDIO_MAVEN_CACHE:-$root/.studio/maven}"
+mkdir -p "$cache"
+cache=$(cd "$cache" && pwd)
+version=3.9.12
+distribution="$cache/apache-maven-$version"
+
+if [[ ! -x "$distribution/bin/mvn" ]]; then
+    stage=$(mktemp -d "$cache/install.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    artifact="apache-maven-$version-bin.tar.gz"
+    url="https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$version/$artifact"
+    sha512=0a1be79f02466533fc1a80abbef8796e4f737c46c6574ede5658b110899942a94db634477dfd3745501c80aef9aac0d4f841d38574373f7e2d24cce89d694f70
+    curl -fsSL "$url" -o "$stage/$artifact"
+    if command -v sha512sum >/dev/null; then
+        printf '%s  %s\n' "$sha512" "$stage/$artifact" | sha512sum -c -
+    else
+        printf '%s  %s\n' "$sha512" "$stage/$artifact" | shasum -a 512 -c -
+    fi
+    tar xzf "$stage/$artifact" -C "$stage"
+    if [[ ! -d "$distribution" ]]; then
+        mv "$stage/apache-maven-$version" "$distribution"
+    fi
+    rm -rf "$stage"
+    trap - EXIT
+fi
+
+exec "$distribution/bin/mvn" -Dmaven.repo.local="$cache/repository" "$@"

@@ -1,0 +1,76 @@
+name: Check Studio
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: studio
+          POSTGRES_USER: studio
+          POSTGRES_PASSWORD: studio-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U studio -d studio"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      STUDIO_OWNER_TOKEN: studio-workflow-only-owner-test-token
+      STUDIO_CI_TOKEN: studio-workflow-only-ci-test-token
+      STUDIO_URL: http://127.0.0.1:8087
+      SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/studio
+      SPRING_DATASOURCE_USERNAME: studio
+      SPRING_DATASOURCE_PASSWORD: studio-ci-only
+      SERVER_PORT: 8087
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            connector/package-lock.json
+            web/package-lock.json
+      - name: Build and test Server
+        run: ./scripts/maven -B -f server/pom.xml verify
+      - name: Build Dashboard
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+      - name: Test Connector
+        run: |
+          npm ci --prefix connector
+          npm test --prefix connector
+      - name: Exercise the HTTP workflow on PostgreSQL
+        shell: bash
+        run: |
+          jar=$(find server/target -maxdepth 1 -name '*.jar' -print -quit)
+          test -n "$jar"
+          java -jar "$jar" > studio.log 2>&1 &
+          studio_pid=$!
+          trap 'kill "$studio_pid" 2>/dev/null || true' EXIT
+          for iteration in {1..30}; do
+            if curl --fail --silent "$STUDIO_URL/api/health" > /dev/null; then
+              node scripts/smoke.mjs
+              exit
+            fi
+            kill -0 "$studio_pid" 2>/dev/null || break
+            sleep 1
+          done
+          cat studio.log
+          exit 1

@@ -1,0 +1,7 @@
+.studio/
+.env
+node_modules/
+dist/
+target/
+*.mv.db
+*.trace.db

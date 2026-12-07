@@ -1,0 +1,39 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: studio
+      POSTGRES_USER: studio
+      POSTGRES_PASSWORD: ${STUDIO_DB_PASSWORD:?Set STUDIO_DB_PASSWORD in .env}
+    volumes:
+      - studio-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "studio", "-d", "studio"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  server:
+    build:
+      context: .
+      dockerfile: deploy/server.Dockerfile
+    environment:
+      SERVER_PORT: 8087
+      STUDIO_OWNER_TOKEN: ${STUDIO_OWNER_TOKEN:?Set STUDIO_OWNER_TOKEN in .env}
+      STUDIO_CI_TOKEN: ${STUDIO_CI_TOKEN:-}
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/studio
+      SPRING_DATASOURCE_USERNAME: studio
+      SPRING_DATASOURCE_PASSWORD: ${STUDIO_DB_PASSWORD:?Set STUDIO_DB_PASSWORD in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+  web:
+    build:
+      context: .
+      dockerfile: deploy/web.Dockerfile
+    ports:
+      - "127.0.0.1:${STUDIO_WEB_PORT:-3000}:80"
+    depends_on:
+      - server
+
+volumes:
+  studio-db:
