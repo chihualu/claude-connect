@@ -38,9 +38,10 @@ function verifyGitFixture() {
   }
 }
 
-async function request(path, { token = owner, body, rejected = false } = {}) {
+async function request(path, { token = owner, body, rejected = false, idempotencyKey } = {}) {
   const headers = {};
   if (token) headers.authorization = `Bearer ${token}`;
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
   if (body !== undefined) headers["content-type"] = "application/json";
   const response = await fetch(new URL(path, base), {
     method: body === undefined ? "GET" : "POST",
@@ -49,7 +50,9 @@ async function request(path, { token = owner, body, rejected = false } = {}) {
     signal: AbortSignal.timeout(15000),
   });
   const payload = await response.json();
-  if (rejected) {
+  if (typeof rejected === "number") {
+    assert.equal(response.status, rejected, path);
+  } else if (rejected) {
     assert.ok([400, 401, 403, 404, 409, 422].includes(response.status), `${path} should reject request, got ${response.status}`);
   } else {
     assert.ok(response.ok, `${path} returned ${response.status}: ${JSON.stringify(payload)}`);
@@ -103,12 +106,35 @@ async function main() {
 
   await postA("/leader", { sessionId: leader.id });
   const leaderEpoch = (await request(room(roomA))).room.leaderEpoch;
-  const decision = await postA("/decisions", { summary: "Document the endpoint", criteria: "README has a working example" }, { token: leader.token });
+  const proposal = { summary: "Document the endpoint", criteria: "README has a working example" };
+  const proposalRequest = { token: leader.token, idempotencyKey: randomUUID() };
+  const [decision, repeatedDecision] = await Promise.all([
+    postA("/decisions", proposal, proposalRequest),
+    postA("/decisions", proposal, proposalRequest),
+  ]);
+  assert.equal(repeatedDecision.id, decision.id);
+  await postA("/decisions", { ...proposal, criteria: "Different criteria" }, { ...proposalRequest, rejected: 409 });
   const taskBody = { decisionId: decision.id, title: "Document API", description: "Write a concise example", assigneeSessionId: worker.id, leaderEpoch };
   await postA("/tasks", taskBody, { token: leader.token, rejected: true });
   await postA(`/decisions/${decision.id}/approve`, {}, { token: leader.token, rejected: true });
   await postA(`/decisions/${decision.id}/approve`, {});
-  const task = await postA("/tasks", taskBody, { token: leader.token });
+  const assignmentRequest = { token: leader.token, idempotencyKey: randomUUID() };
+  const [task, repeatedTask] = await Promise.all([
+    postA("/tasks", taskBody, assignmentRequest),
+    postA("/tasks", taskBody, assignmentRequest),
+  ]);
+  assert.equal(repeatedTask.id, task.id);
+  await postA("/tasks", { ...taskBody, title: "Different task" }, { ...assignmentRequest, rejected: 409 });
+  const afterRetry = await request(room(roomA));
+  assert.equal(afterRetry.decisions.length, 1);
+  assert.equal(afterRetry.tasks.length, 1);
+  const { events: creationEvents } = await request(room(roomA) + "/events?after=0&limit=100");
+  assert.equal(creationEvents.filter(event => event.type === "decision.proposed").length, 1);
+  assert.equal(creationEvents.filter(event => event.type === "task.assigned").length, 1);
+  const { messages: assignments } = await request("/api/inbox?after=0", { token: worker.token });
+  assert.deepEqual(assignments.map(item => item.taskId), [task.id]);
+  await request(`/api/inbox/${assignments[0].id}/ack`, { token: worker.token, body: {} });
+  console.log("PASS concurrent proposal and assignment retries create one decision, task, event per operation, and delivery");
   const followUpDecision = await postA("/decisions", { summary: "Add examples", criteria: "Build on the primary task" }, { token: leader.token });
   await postA(`/decisions/${followUpDecision.id}/approve`, {});
   const dependent = await postA("/tasks", {
@@ -142,12 +168,35 @@ async function main() {
   await postA("/pause", { paused: false });
   await postA(taskPath + "/complete", { attemptId: firstAttempt, commitSha: firstSha, evidence: "initial contribution" }, { token: worker.token });
   await postA(taskPath + "/review", { attemptId: firstAttempt, commitSha: firstSha, outcome: "PASS", evidence: "self review" }, { token: worker.token, rejected: true });
-  await postA(taskPath + "/review", { attemptId: firstAttempt, commitSha: firstSha, outcome: "FAIL", evidence: "missing example output" }, { token: leader.token });
+  const failedReview = { attemptId: firstAttempt, commitSha: firstSha, outcome: "FAIL", evidence: "missing example output" };
+  await postA(taskPath + "/review", failedReview, { token: leader.token });
+  await postA(taskPath + "/review", failedReview, { token: leader.token });
+  const corrections = async (token, taskId) => {
+    const { messages } = await request("/api/inbox?after=0&includeTaskFeedback=true", { token });
+    return messages.filter(item => item.kind === "task.changes_requested" && item.taskId === taskId);
+  };
+  const workerCorrections = await corrections(worker.token, task.id);
+  assert.equal(workerCorrections.length, 1);
+  const [reviewFeedback] = workerCorrections;
+  assert.equal(reviewFeedback.targetSessionId, worker.id);
+  assert.equal(reviewFeedback.attemptId, firstAttempt);
+  assert.equal(reviewFeedback.commitSha, firstSha);
+  assert.equal(reviewFeedback.decisionId, decision.id);
+  assert.ok(reviewFeedback.text.includes(failedReview.evidence));
+  assert.equal((await corrections(worker.token, task.id))[0].id, reviewFeedback.id);
+  assert.equal((await corrections(leader.token, task.id)).length, 0);
+  assert.equal((await corrections(reviewer.token, task.id)).length, 0);
+  assert.ok(!(await request("/api/inbox?after=0", { token: worker.token })).messages.some(item => item.id === reviewFeedback.id));
+  await postA("/pause", { paused: true });
+  assert.equal((await corrections(worker.token, task.id)).length, 0);
+  await postA("/pause", { paused: false });
+  assert.equal((await corrections(worker.token, task.id))[0].id, reviewFeedback.id);
   await postA(taskPath + "/accept", { attemptId: firstAttempt, leaderEpoch: newEpoch }, { token: reviewer.token, rejected: true });
 
   const retry = await postA(taskPath + "/claim", {}, { token: worker.token });
   const secondAttempt = retry.attemptId ?? retry.attempt?.id;
   assert.ok(secondAttempt && secondAttempt !== firstAttempt, "returned work must give the worker a fresh attempt");
+  assert.equal((await corrections(worker.token, task.id)).length, 0, "new claim supersedes old feedback");
   await postA(taskPath + "/complete", { attemptId: firstAttempt, commitSha: firstSha, evidence: "late report" }, { token: worker.token, rejected: true });
   await postA(taskPath + "/complete", { attemptId: secondAttempt, commitSha: finalSha, evidence: "example and expected output added" }, { token: worker.token });
   await postA(taskPath + "/review", { attemptId: secondAttempt, commitSha: finalSha, outcome: "PASS", evidence: "independent review of revised commit" }, { token: leader.token });
@@ -166,7 +215,21 @@ async function main() {
   const cancelled = await request(room(roomA) + `/tasks/${dependent.id}`);
   assert.equal(cancelled.status, "CANCELLED");
   await postA(`/tasks/${dependent.id}/complete`, { attemptId: dependentAttempt, commitSha: finalSha, evidence: "stale cancelled attempt" }, { token: worker.token, rejected: true });
-  assert.ok((await postB(`/tasks/${secondTask.id}/claim`, {}, { token: worker.token })).attempt.id);
+  const secondPath = `/tasks/${secondTask.id}`;
+  const otherAttempt = (await postB(secondPath + "/claim", {}, { token: worker.token })).attempt.id;
+  const failedCi = { attemptId: otherAttempt, commitSha: firstSha, outcome: "FAIL", evidence: "expected 42, got 41", ciUrl: "https://ci.example.invalid/runs/1" };
+  await postB(secondPath + "/complete", { attemptId: otherAttempt, commitSha: firstSha, evidence: "Initial implementation" }, { token: worker.token });
+  await postB(secondPath + "/ci", failedCi, { token: ciToken ?? owner });
+  await postB(secondPath + "/ci", failedCi, { token: ciToken ?? owner });
+  const ciCorrections = await corrections(worker.token, secondTask.id);
+  assert.equal(ciCorrections.length, 1);
+  assert.equal(ciCorrections[0].attemptId, otherAttempt);
+  assert.equal(ciCorrections[0].commitSha, firstSha);
+  assert.ok(ciCorrections[0].text.includes(failedCi.evidence));
+  assert.ok(ciCorrections[0].text.includes(failedCi.ciUrl));
+  await postB(secondPath + "/requeue", { attemptId: otherAttempt });
+  assert.equal((await corrections(worker.token, secondTask.id)).length, 0, "requeue supersedes old feedback");
+  console.log("PASS durable review and CI feedback, scoped to the worker, attempt and SHA, without stale redelivery");
   const firstPage = await request(room(roomA) + "/events?after=0&limit=2");
   const nextPage = await request(room(roomA) + `/events?after=${firstPage.nextCursor}&limit=2`);
   assert.equal(firstPage.events.length, 2);

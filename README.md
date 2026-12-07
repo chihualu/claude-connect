@@ -49,6 +49,10 @@ npm run dev --prefix web
 4. Worker 認領後在自己的 Git 工作目錄開發，提交 commit SHA 與執行證據。同一 Session 跨 Room 同時只能持有一個執行中的任務。
 5. 其他 Session 針對同一個 commit 做獨立審查，額外附上 CI 結果。Leader 驗收後由 Human 確認結案。若更換 Leader，既有工作仍保留，舊任期的派工或驗收請求會被拒絕。
 
+若提交後審查或 CI 失敗，Worker 重連後可用 `read_inbox` 取得退修原因、attempt 與 commit SHA，再用 `task_status` 核對結果。Claude Code Channels 也會提示這筆退修。新嘗試開始或任務改派後，舊的退修通知會從待收清單移除。
+
+透過 MCP 提案或派工時，可在第一次呼叫 `propose_decision` 或 `assign_task` 前選定一個 `idempotencyKey`。如果回應中斷，重送相同參數與 key 即可取得原本的決策或任務。HTTP 客戶端使用 `Idempotency-Key` header。Web 介面會在同一個 Room 畫面重送未改動的表單時沿用原 key。
+
 ## 連線 Codex 與 Claude
 
 在執行 AI 客戶端的電腦安裝 Node.js 22 以上，並從專案根目錄安裝 Connector：

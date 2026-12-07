@@ -2,6 +2,8 @@
 
 評估基準為 `77fe0fa`。目前 Server 已保存 Room、決策、任務依賴及每次交付的 commit、Review 與 CI 證據。Worker 可離線收件，Leader 交接後由 Server 核對任期。以下是建議開發順序，優先解決需要人替不同 Session 傳話或追查狀態的地方。
 
+**實作進度**　本分支已加入提案與派工的重送去重，以及驗證失敗時的 Worker 退修通知。下列重現紀錄描述改善前的版本。跨決策依賴阻塞、Human Desk 和跨電腦接手仍在規劃中。[目前的使用方式](../README.md#協作流程)
+
 ## 三個已重現的情境
 
 使用此分支的 Spring Boot 服務、全新 H2 記憶體資料庫及一個測試 Room，透過 HTTP 註冊 Leader、Worker、Reviewer 三個獨立 Session，觀察到下列結果。

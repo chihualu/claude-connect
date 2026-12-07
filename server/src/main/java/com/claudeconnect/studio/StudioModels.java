@@ -1,5 +1,6 @@
 package com.claudeconnect.studio;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import java.util.List;
 
@@ -12,7 +13,8 @@ final class StudioModels {
         }
 
         String displayName() {
-            return session == null ? "Human" : session.name();
+            if (session != null) return session.name();
+            return kind.equals("ci") ? "CI" : "Human";
         }
 
         boolean owner() {
@@ -32,7 +34,9 @@ final class StudioModels {
     record Joined(Session session, String roomId, String token) {}
     record Message(long sequence, String id, String roomId, String senderSessionId, String senderName,
                    String targetSessionId, String kind, String text, String taskId, String decisionId,
-                   String createdAt, String acknowledgedAt) {}
+                   String createdAt, String acknowledgedAt,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) String attemptId,
+                   @JsonInclude(JsonInclude.Include.NON_NULL) String commitSha) {}
     record Inbox(List<Message> messages, long nextCursor) {}
     record Decision(String id, String proposerSessionId, String summary, String criteria, String status,
                     String createdAt, String approvedAt, String vetoedAt, String vetoReason) {}

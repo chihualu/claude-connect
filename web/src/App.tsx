@@ -164,6 +164,7 @@ function RoomStudio({ token, identity, room, project, onCreate, connectionForm }
   const [invite, setInvite] = useState<Invite | null>(null)
   const [copied, setCopied] = useState(false)
   const freshness = useRef(0)
+  const pendingCreates = useRef(new Map<string, { body: string; key: string }>())
   const roomId = room?.id
   const owner = isOwner(identity)
   const activeRoom = snapshot?.room ?? room
@@ -214,7 +215,15 @@ function RoomStudio({ token, identity, room, project, onCreate, connectionForm }
     setActionError('')
     setBusy(true)
     try {
-      await request(token, roomPath(roomId, suffix), body)
+      let key: string | undefined
+      if (suffix === '/tasks' || suffix === '/decisions') {
+        const serialized = JSON.stringify(body)
+        const previous = pendingCreates.current.get(suffix)
+        key = previous?.body === serialized ? previous.key : crypto.getRandomValues(new Uint32Array(4)).join('-')
+        pendingCreates.current.set(suffix, { body: serialized, key })
+      }
+      await request(token, roomPath(roomId, suffix), body, undefined, key)
+      if (key && pendingCreates.current.get(suffix)?.key === key) pendingCreates.current.delete(suffix)
       const version = ++freshness.current
       try {
         const current = await request<RoomSnapshot>(token, roomPath(roomId))

@@ -1,3 +1,5 @@
+import { inboxPath } from './api.js';
+
 const idleMs = 2000;
 const maximumDelayMs = 30_000;
 
@@ -8,18 +10,24 @@ function channelNotification(message, workOnAssignment) {
     kind: message.kind,
   };
   if (message.senderSessionId) meta.sender_session_id = message.senderSessionId;
-  if (message.kind === 'task.assigned') {
-    meta.task_id = message.taskId;
-    meta.decision_id = message.decisionId;
+  if (message.kind === 'chat.message') {
+    return { content: 'Room message from ' + message.senderName + ':\n' + message.text, meta };
+  }
+  if (message.kind !== 'task.assigned' && message.kind !== 'task.changes_requested') return null;
+  meta.task_id = message.taskId;
+  meta.decision_id = message.decisionId;
+  if (message.kind === 'task.changes_requested') {
+    meta.attempt_id = message.attemptId;
+    meta.commit_sha = message.commitSha;
     return {
-      content: workOnAssignment
-        ? 'A task was assigned to this session. Read it and the approved decision, then use claim_task. Work only if the claim succeeds and follow your local tool permissions. Report the exact commit and checks with submit_task. Leave review to a different session.'
-        : 'A task was assigned to this session. Read it and show it to the local user before claiming or starting work.',
+      content: 'Verification requested changes. Use task_status to check the current attempt, commit, and failed review or CI evidence. Show the feedback to the local user. Follow the operator\'s instructions for repairs and use claim_task before starting a new attempt.',
       meta,
     };
   }
   return {
-    content: 'Room message from ' + message.senderName + ':\n' + message.text,
+    content: workOnAssignment
+      ? 'A task was assigned to this session. Read it and the approved decision, then use claim_task. Work only if the claim succeeds and follow your local tool permissions. Report the exact commit and checks with submit_task. Leave review to a different session.'
+      : 'A task was assigned to this session. Read it and show it to the local user before claiming or starting work.',
     meta,
   };
 }
@@ -47,15 +55,12 @@ export function startSync({ api, server, channels, workOnAssignment, signal }) {
         await acknowledge(awaitingAck);
         awaitingAck = undefined;
       }
-      const { messages } = await api.request('/api/inbox?after=0&limit=20');
+      const { messages } = await api.request(inboxPath(20));
       for (const message of messages) {
         if (signal.aborted) return;
-        // Ignore other event types until the connector knows how to handle them.
-        if (message.kind !== 'chat.message' && message.kind !== 'task.assigned') continue;
-        await server.notification({
-          method: 'notifications/claude/channel',
-          params: channelNotification(message, workOnAssignment),
-        });
+        const params = channelNotification(message, workOnAssignment);
+        if (!params) continue;
+        await server.notification({ method: 'notifications/claude/channel', params });
         awaitingAck = message.id;
         await acknowledge(awaitingAck);
         awaitingAck = undefined;
